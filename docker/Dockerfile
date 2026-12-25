@@ -109,8 +109,16 @@ ARG POETRY_HOME=/opt/poetry
 ARG POETRY_INSTALLER_PARALLEL=true
 ARG POETRY_VERSION=2.1.4
 ARG POETRY_VIRTUALENVS_CREATE=false
-ADD https://install.python-poetry.org /tmp/install-poetry.py
-RUN python /tmp/install-poetry.py --version ${POETRY_VERSION}
+# Install a pinned Poetry from PyPI into an isolated venv (same layout as the official installer:
+# only the poetry shim is on PATH, so the venv's python never shadows the system one) instead of piping the unversioned
+# install.python-poetry.org script: reproducible, and needs no egress beyond PyPI.
+# DL3042 - run pip install with --no-cache-dir (https://github.com/hadolint/hadolint/issues/497)
+# hadolint ignore=DL3042
+RUN --mount=type=cache,target="/root/.cache/pip",sharing=locked \
+    python -m venv "${POETRY_HOME}/venv" && \
+    "${POETRY_HOME}/venv/bin/pip" install "poetry==${POETRY_VERSION}" && \
+    mkdir -p "${POETRY_HOME}/bin" && \
+    ln -s "${POETRY_HOME}/venv/bin/poetry" "${POETRY_HOME}/bin/poetry"
 
 # Add poetry install location to the $PATH
 ENV PATH="${POETRY_HOME}/bin:${PATH}"

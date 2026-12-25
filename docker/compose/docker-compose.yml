@@ -1,0 +1,150 @@
+---
+# Standalone production-style stack: Nautobot (uWSGI) + Celery worker + Celery beat + PostgreSQL + Redis.
+# Builds the `final` target of docker/Dockerfile from this checkout.
+#
+#   cp .env.example .env       # then replace every CHANGE_ME value
+#   docker compose up -d --build
+#   docker compose down        # stop, keep data
+#   docker compose down -v     # stop and delete all volumes (DB, Redis, media)
+#
+# Required secrets use ${VAR:?}, so compose refuses to start with an incomplete .env.
+name: nautobot
+
+x-nautobot-image: &nautobot-image
+  image: "local/nautobot:${NAUTOBOT_IMAGE_TAG:-local}-py${PYTHON_VER:-3.12}"
+
+x-nautobot-env: &nautobot-env
+  NAUTOBOT_ALLOWED_HOSTS: "${NAUTOBOT_ALLOWED_HOSTS:-localhost 127.0.0.1 [::1]}"
+  NAUTOBOT_SECRET_KEY: "${NAUTOBOT_SECRET_KEY:?set NAUTOBOT_SECRET_KEY in .env}"
+  NAUTOBOT_DB_ENGINE: "django.db.backends.postgresql"
+  NAUTOBOT_DB_HOST: "db"
+  NAUTOBOT_DB_PORT: "5432"
+  NAUTOBOT_DB_NAME: "${POSTGRES_DB:-nautobot}"
+  NAUTOBOT_DB_USER: "${POSTGRES_USER:-nautobot}"
+  NAUTOBOT_DB_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+  NAUTOBOT_REDIS_HOST: "redis"
+  NAUTOBOT_REDIS_PORT: "6379"
+  NAUTOBOT_REDIS_PASSWORD: "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}"
+  NAUTOBOT_INSTALLATION_METRICS_ENABLED: "${NAUTOBOT_INSTALLATION_METRICS_ENABLED:-false}"
+  NAUTOBOT_LOG_LEVEL: "${NAUTOBOT_LOG_LEVEL:-INFO}"
+
+services:
+  # The final image runs as uid 999 (nautobot); a fresh named volume is root-owned, so fix it once.
+  media_permissions:
+    <<: *nautobot-image
+    user: "0:0"
+    entrypoint: ["chown", "-R", "999:999", "/opt/nautobot/media"]
+    restart: "no"
+    volumes:
+      - media:/opt/nautobot/media
+    depends_on:
+      nautobot_build:
+        condition: service_completed_successfully
+
+  # Build-only service: guarantees the image exists before anything that runs it starts.
+  nautobot_build:
+    <<: *nautobot-image
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile
+      target: final
+      args:
+        PYTHON_VER: "${PYTHON_VER:-3.12}"
+    entrypoint: ["true"]
+    restart: "no"
+
+  nautobot:
+    <<: *nautobot-image
+    init: true
+    restart: unless-stopped
+    environment:
+      <<: *nautobot-env
+      NAUTOBOT_CREATE_SUPERUSER: "${NAUTOBOT_CREATE_SUPERUSER:-false}"
+      NAUTOBOT_SUPERUSER_NAME: "${NAUTOBOT_SUPERUSER_NAME:-admin}"
+      NAUTOBOT_SUPERUSER_EMAIL: "${NAUTOBOT_SUPERUSER_EMAIL:-admin@example.com}"
+      NAUTOBOT_SUPERUSER_PASSWORD: "${NAUTOBOT_SUPERUSER_PASSWORD:-}"
+      NAUTOBOT_SUPERUSER_API_TOKEN: "${NAUTOBOT_SUPERUSER_API_TOKEN:-}"
+    ports:
+      - "${NAUTOBOT_BIND_ADDR:-127.0.0.1}:${NAUTOBOT_HTTP_PORT:-8080}:8080"
+      - "${NAUTOBOT_BIND_ADDR:-127.0.0.1}:${NAUTOBOT_HTTPS_PORT:-8443}:8443"
+    volumes:
+      - media:/opt/nautobot/media
+    depends_on:
+      media_permissions:
+        condition: service_completed_successfully
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # The image HEALTHCHECK (nautobot-server health_check, 5m start period) covers first-run migrations.
+
+  celery_worker:
+    <<: *nautobot-image
+    init: true
+    restart: unless-stopped
+    entrypoint: ["nautobot-server", "celery", "worker", "--loglevel", "INFO", "--events"]
+    environment: *nautobot-env
+    volumes:
+      - media:/opt/nautobot/media
+    healthcheck:
+      test: ["CMD-SHELL", "nautobot-server celery inspect ping --destination celery@$$HOSTNAME"]
+      interval: 60s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    depends_on:
+      nautobot:
+        condition: service_healthy
+
+  celery_beat:
+    <<: *nautobot-image
+    init: true
+    restart: unless-stopped
+    entrypoint: ["nautobot-server", "celery", "beat", "--loglevel", "INFO"]
+    environment: *nautobot-env
+    healthcheck:
+      # Nautobot's beat scheduler touches this file on every tick.
+      test: ["CMD-SHELL", "[ $$(find /tmp/nautobot_celery_beat_heartbeat -mmin -0.1 | wc -l) -eq 1 ]"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    depends_on:
+      nautobot:
+        condition: service_healthy
+
+  db:
+    image: "postgres:${POSTGRES_IMAGE_TAG:-17.6-alpine}"
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-nautobot}"
+      POSTGRES_USER: "${POSTGRES_USER:-nautobot}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d $$POSTGRES_DB -U $$POSTGRES_USER"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+
+  redis:
+    image: "redis:${REDIS_IMAGE_TAG:-7.4.12-alpine}"
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}"
+      REDISCLI_AUTH: "${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}"
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pgdata:
+  redis:
+  media:
